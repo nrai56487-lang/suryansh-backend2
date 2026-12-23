@@ -5,9 +5,10 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Extract YouTube Video ID from any YouTube link
+// Extract YouTube Video ID
 function getYouTubeId(url) {
-  const match = url.match(/(?:v=|youtu\.be\/|shorts\/)([a-zA-Z0-9_-]{11})/);
+  if (!url) return null;
+  const match = url.match(/(?:v=|youtu\.be\/|shorts\/|embed\/)([a-zA-Z0-9_-]{11})/);
   return match ? match[1] : null;
 }
 
@@ -16,32 +17,41 @@ app.get('/', (req, res) => {
   res.json({ status: 'online', brand: 'SURYANSH EDITS API', message: 'Cloud Downloader Active!' });
 });
 
-// Cloud Download Endpoint
-app.post('/download', async (req, res) => {
-  const { url, quality = '720p', format = 'mp4' } = req.body;
+// Handle ANY POST download route (/download, /api/download, etc.)
+app.post('*', async (req, res) => {
+  console.log('Incoming POST:', req.path, req.body);
+  const { url, quality = '720p', format = 'mp4' } = req.body || {};
   if (!url) return res.status(400).json({ error: 'Missing URL' });
 
   const videoId = getYouTubeId(url);
   if (!videoId) return res.status(400).json({ error: 'Please paste a valid YouTube link' });
 
   try {
-    const apiUrl = `https://${process.env.RAPIDAPI_HOST}/dl?id=${videoId}`;
+    const host = (process.env.RAPIDAPI_HOST || '').trim();
+    const key = (process.env.RAPIDAPI_KEY || '').trim();
+
+    const apiUrl = `https://${host}/dl?id=${videoId}`;
     const response = await fetch(apiUrl, {
       method: 'GET',
       headers: {
-        'x-rapidapi-key': process.env.RAPIDAPI_KEY,
-        'x-rapidapi-host': process.env.RAPIDAPI_HOST
+        'x-rapidapi-key': key,
+        'x-rapidapi-host': host
       }
     });
 
-    const data = await response.json();
+    const text = await response.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      return res.status(500).json({ error: 'RapidAPI returned non-JSON: ' + text.slice(0, 100) });
+    }
 
-    // Pick the best available MP4 stream from the API response
     const formats = data.formats || data.adaptiveFormats || [];
     const mp4 = formats.find(f => f.mimeType?.includes('video/mp4') && f.url) || formats[0];
 
     if (!mp4 || !mp4.url) {
-      return res.status(500).json({ error: 'Could not fetch video stream. Try another link.' });
+      return res.status(500).json({ error: data.message || 'Could not fetch video stream.' });
     }
 
     return res.json({
@@ -53,6 +63,11 @@ app.post('/download', async (req, res) => {
   } catch (err) {
     return res.status(500).json({ error: 'Cloud API error: ' + err.message });
   }
+});
+
+// Always return JSON (never HTML)
+app.use((req, res) => {
+  res.status(404).json({ error: `Route not found: ${req.method} ${req.path}` });
 });
 
 app.listen(process.env.PORT || 3000, () => console.log('SURYANSH EDITS Cloud API running'));
