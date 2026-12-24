@@ -5,7 +5,29 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Match website quality & format buttons to API format codes
+// =============================================================================
+// HELPER FUNCTIONS
+// =============================================================================
+
+/**
+ * Simple async delay utility for polling merge progress.
+ */
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Detect whether a URL belongs to Instagram or YouTube.
+ */
+function isInstagramUrl(url) {
+  return /(?:^|\/\/)(?:www\.|m\.)?instagram\.com\//i.test(url);
+}
+
+function isYouTubeUrl(url) {
+  return /(?:youtube\.com|youtu\.be)/i.test(url);
+}
+
+/**
+ * Match website quality & format buttons to YouTube API format codes.
+ */
 function pickFormat(quality = '1080p', format = 'mp4') {
   const f = String(format).toLowerCase();
   const q = String(quality).toLowerCase();
@@ -20,86 +42,303 @@ function pickFormat(quality = '1080p', format = 'mp4') {
   return { apiFormat: '720', ext: 'mp4' };
 }
 
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Clean a title string so it is safe to use as a filename.
+ */
+function sanitizeFilename(rawTitle, fallback = 'suryansh-edits-media') {
+  const cleaned = String(rawTitle || fallback)
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '')
+    .slice(0, 50);
+  return cleaned || fallback;
+}
+
+/**
+ * Recursively inspect a RapidAPI Instagram JSON response to extract
+ * the best direct video/media URL regardless of which IG RapidAPI provider is used.
+ */
+function extractInstagramMedia(payload) {
+  const candidates = [];
+  let title = '';
+
+  const preferredKeys = [
+    'download_url',
+    'downloadUrl',
+    'video_url',
+    'videoUrl',
+    'media',
+    'url',
+    'link',
+    'hd',
+    'sd',
+    'src'
+  ];
+
+  function scan(node, depth = 0) {
+    if (!node || depth > 7) return;
+
+    if (typeof node === 'string') {
+      const trimmed = node.trim();
+      if (/^https?:\/\//i.test(trimmed) && !/instagram\.com\/(p|reel|reels|tv)\//i.test(trimmed)) {
+        candidates.push(trimmed);
+      }
+      return;
+    }
+
+    if (Array.isArray(node)) {
+      for (const item of node) scan(item, depth + 1);
+      return;
+    }
+
+    if (typeof node === 'object') {
+      if (!title && typeof node.title === 'string' && node.title.trim()) {
+        title = node.title.trim();
+      } else if (!title && typeof node.caption === 'string' && node.caption.trim()) {
+        title = node.caption.trim();
+      }
+
+      // Check high-priority download keys first
+      for (const key of preferredKeys) {
+        if (key in node) scan(node[key], depth + 1);
+      }
+
+      // Scan remaining nested objects/arrays
+      for (const [k, v] of Object.entries(node)) {
+        if (preferredKeys.includes(k)) continue;
+        if (/thumb|avatar|profile|pic|cover/i.test(k)) continue;
+        if (v && typeof v === 'object') scan(v, depth + 1);
+      }
+    }
+  }
+
+  scan(payload);
+
+  // Prefer direct video files or CDN video streams over static images
+  const bestVideo = candidates.find((u) => /\.mp4(\?|$)|video|cdninstagram|fbcdn|rapidcdn/i.test(u) && !/\.(jpg|jpeg|png|webp)(\?|$)/i.test(u));
+  return {
+    downloadUrl: bestVideo || candidates[0] || '',
+    title
+  };
+}
+
+// =============================================================================
+// PLATFORM HANDLERS
+// =============================================================================
+
+/**
+ * Handle YouTube 720p / 1080p / 4K / 8K / MP3 downloads via RapidAPI.
+ */
+async function handleYouTubeDownload(cleanUrl, quality, format) {
+  const host = (process.env.RAPIDAPI_HOST || 'youtube-info-download-api.p.rapidapi.com').trim();
+  const key = (process.env.RAPIDAPI_KEY || '').trim();
+  if (!key) {
+    return { statusCode: 500, body: { error: 'Missing RAPIDAPI_KEY in Render Environment Variables.' } };
+  }
+
+  const { apiFormat, ext } = pickFormat(quality, format);
+
+  // 1. Start server-side video + audio merge job
+  const startUrl = `https://${host}/ajax/download.php?format=${encodeURIComponent(apiFormat)}&url=${encodeURIComponent(cleanUrl)}&add_info=0`;
+  const startRes = await fetch(startUrl, {
+    method: 'GET',
+    headers: {
+      'x-rapidapi-key': key,
+      'x-rapidapi-host': host
+    }
+  });
+
+  const startText = await startRes.text();
+  let startData;
+  try {
+    startData = JSON.parse(startText);
+  } catch {
+    return { statusCode: 500, body: { error: 'YouTube API returned non-JSON: ' + startText.slice(0, 100) } };
+  }
+
+  if (!startRes.ok || (!startData.success && !startData.progress_url && !startData.download_url)) {
+    return {
+      statusCode: 500,
+      body: { error: startData.message || startData.text || 'Failed to start YouTube download job.' }
+    };
+  }
+
+  let finalUrl = startData.download_url || '';
+
+  // 2. Poll progress_url until audio + video merge reaches 100%
+  if (!finalUrl && startData.progress_url) {
+    for (let i = 0; i < 60; i++) {
+      await wait(2000);
+      const progRes = await fetch(startData.progress_url);
+      const prog = await progRes.json().catch(() => ({}));
+
+      if (prog.success === 1 && prog.download_url) {
+        finalUrl = prog.download_url;
+        break;
+      }
+      if (prog.error || (prog.text && /^(failed|expired|error)$/i.test(prog.text.trim()))) {
+        return {
+          statusCode: 500,
+          body: { error: prog.message || prog.error || prog.text || 'Video conversion failed.' }
+        };
+      }
+    }
+  }
+
+  if (!finalUrl) {
+    return { statusCode: 504, body: { error: 'Merging took too long. Try a shorter video or 1080p.' } };
+  }
+
+  const cleanTitle = sanitizeFilename(startData.title, 'suryansh-edits-video');
+  return {
+    statusCode: 200,
+    body: {
+      status: 'ready',
+      platform: 'youtube',
+      title: startData.title || 'YouTube Video',
+      message: `Ready (${quality} with Audio): ${startData.title || 'YouTube Video'}`,
+      downloadUrl: finalUrl,
+      ext,
+      filename: `${cleanTitle}-${quality}.${ext}`
+    }
+  };
+}
+
+/**
+ * Handle Instagram Reels / Video downloads via your RapidAPI Instagram subscription.
+ *
+ * Render Environment Variables:
+ *   IG_RAPIDAPI_HOST   -> Required (e.g., instagram-downloader-download-instagram-videos-stories1.p.rapidapi.com)
+ *   IG_RAPIDAPI_PATH   -> Optional (default: /get-info-rapidapi)
+ *   IG_RAPIDAPI_METHOD -> Optional (default: GET, or set to POST)
+ *   IG_RAPIDAPI_PARAM  -> Optional (default: url)
+ *   IG_RAPIDAPI_KEY    -> Optional (defaults to your existing RAPIDAPI_KEY)
+ */
+async function handleInstagramDownload(cleanUrl, quality) {
+  const igHost = (process.env.IG_RAPIDAPI_HOST || '').trim();
+  const igKey = (process.env.IG_RAPIDAPI_KEY || process.env.RAPIDAPI_KEY || '').trim();
+  const igPathRaw = (process.env.IG_RAPIDAPI_PATH || '/get-info-rapidapi').trim();
+  const igPath = igPathRaw.startsWith('/') ? igPathRaw : `/${igPathRaw}`;
+  const igMethod = (process.env.IG_RAPIDAPI_METHOD || 'GET').trim().toUpperCase();
+  const igParam = (process.env.IG_RAPIDAPI_PARAM || 'url').trim();
+
+  if (!igKey) {
+    return { statusCode: 500, body: { error: 'Missing RAPIDAPI_KEY in Render Environment Variables.' } };
+  }
+
+  if (!igHost) {
+    return {
+      statusCode: 400,
+      body: {
+        error: 'Instagram API not configured yet. Add IG_RAPIDAPI_HOST in Render Environment Variables.'
+      }
+    };
+  }
+
+  const headers = {
+    'x-rapidapi-key': igKey,
+    'x-rapidapi-host': igHost
+  };
+
+  let endpoint = `https://${igHost}${igPath}`;
+  const fetchOptions = { method: igMethod, headers };
+
+  if (igMethod === 'POST') {
+    headers['Content-Type'] = 'application/json';
+    fetchOptions.body = JSON.stringify({ [igParam]: cleanUrl });
+  } else {
+    const joiner = endpoint.includes('?') ? '&' : '?';
+    endpoint = `${endpoint}${joiner}${encodeURIComponent(igParam)}=${encodeURIComponent(cleanUrl)}`;
+  }
+
+  const igRes = await fetch(endpoint, fetchOptions);
+  const igText = await igRes.text();
+
+  let igData;
+  try {
+    igData = JSON.parse(igText);
+  } catch {
+    return { statusCode: 500, body: { error: 'Instagram API returned non-JSON: ' + igText.slice(0, 100) } };
+  }
+
+  if (!igRes.ok) {
+    return {
+      statusCode: igRes.status,
+      body: { error: igData.message || igData.error || `Instagram API error (HTTP ${igRes.status})` }
+    };
+  }
+
+  const { downloadUrl, title } = extractInstagramMedia(igData);
+  if (!downloadUrl) {
+    return {
+      statusCode: 500,
+      body: { error: igData.message || igData.error || 'Could not find downloadable Instagram video stream.' }
+    };
+  }
+
+  const cleanTitle = sanitizeFilename(title, 'suryansh-edits-reel');
+  return {
+    statusCode: 200,
+    body: {
+      status: 'ready',
+      platform: 'instagram',
+      title: title || 'Instagram Reel',
+      message: `Ready (Instagram): ${title || 'Instagram Reel'}`,
+      downloadUrl,
+      ext: 'mp4',
+      filename: `${cleanTitle}-${quality}.mp4`
+    }
+  };
+}
+
+// =============================================================================
+// ROUTES
+// =============================================================================
 
 // Health check
 app.get('/', (req, res) => {
-  res.json({ status: 'online', brand: 'SURYANSH EDITS API', message: 'Merged 4K/8K Cloud Downloader Active!' });
+  res.json({
+    status: 'online',
+    brand: 'SURYANSH EDITS API',
+    youtube: 'active',
+    instagram: process.env.IG_RAPIDAPI_HOST ? 'active' : 'needs IG_RAPIDAPI_HOST',
+    message: 'Universal YouTube 4K/8K + Instagram Cloud Downloader Active!'
+  });
 });
 
-// Handle ANY POST download route
+// Handle ANY POST download route (auto-detects YouTube vs Instagram)
 app.post('*', async (req, res) => {
   const { url, quality = '1080p', format = 'mp4' } = req.body || {};
-  if (!url) return res.status(400).json({ error: 'Missing URL' });
+  const cleanUrl = String(url || '').trim();
 
-  const host = (process.env.RAPIDAPI_HOST || 'youtube-info-download-api.p.rapidapi.com').trim();
-  const key = (process.env.RAPIDAPI_KEY || '').trim();
-  const { apiFormat, ext } = pickFormat(quality, format);
+  if (!cleanUrl) {
+    return res.status(400).json({ error: 'Missing URL' });
+  }
 
   try {
-    // 1. Start server-side video + audio merge job
-    const startUrl = `https://${host}/ajax/download.php?format=${encodeURIComponent(apiFormat)}&url=${encodeURIComponent(url.trim())}&add_info=0`;
-    const startRes = await fetch(startUrl, {
-      method: 'GET',
-      headers: {
-        'x-rapidapi-key': key,
-        'x-rapidapi-host': host
-      }
-    });
-
-    const startText = await startRes.text();
-    let startData;
-    try {
-      startData = JSON.parse(startText);
-    } catch {
-      return res.status(500).json({ error: 'API returned non-JSON: ' + startText.slice(0, 100) });
+    if (isInstagramUrl(cleanUrl)) {
+      const result = await handleInstagramDownload(cleanUrl, quality);
+      return res.status(result.statusCode).json(result.body);
     }
 
-    if (!startRes.ok || (!startData.success && !startData.progress_url && !startData.download_url)) {
-      return res.status(500).json({ error: startData.message || startData.text || 'Failed to start download job.' });
+    if (isYouTubeUrl(cleanUrl)) {
+      const result = await handleYouTubeDownload(cleanUrl, quality, format);
+      return res.status(result.statusCode).json(result.body);
     }
 
-    let finalUrl = startData.download_url || '';
-
-    // 2. Poll progress_url (free) until audio + video merge reaches 100%
-    if (!finalUrl && startData.progress_url) {
-      for (let i = 0; i < 60; i++) {
-        await wait(2000);
-        const progRes = await fetch(startData.progress_url);
-        const prog = await progRes.json().catch(() => ({}));
-
-        if (prog.success === 1 && prog.download_url) {
-          finalUrl = prog.download_url;
-          break;
-        }
-        if (prog.error || (prog.text && /^(failed|expired|error)$/i.test(prog.text.trim()))) {
-          return res.status(500).json({ error: prog.message || prog.error || prog.text || 'Video conversion failed.' });
-        }
-      }
-    }
-
-    if (!finalUrl) {
-      return res.status(504).json({ error: 'Merging took too long. Try a shorter video or 1080p.' });
-    }
-
-    const cleanTitle = (startData.title || 'suryansh-edits-video')
-      .replace(/[^a-zA-Z0-9_-]/g, '_')
-      .slice(0, 50);
-
-    return res.json({
-      status: 'ready',
-      message: `Ready (${quality} with Audio): ${startData.title || 'YouTube Video'}`,
-      downloadUrl: finalUrl,
-      filename: `${cleanTitle}-${quality}.${ext}`
-    });
+    return res.status(400).json({ error: 'Please paste a valid YouTube or Instagram link.' });
   } catch (err) {
     return res.status(500).json({ error: 'Cloud API error: ' + err.message });
   }
 });
 
+// Fallback for unknown GET routes
 app.use((req, res) => {
   res.status(404).json({ error: `Route not found: ${req.method} ${req.path}` });
 });
 
-const server = app.listen(process.env.PORT || 3000, () => console.log('SURYANSH EDITS Merged Cloud API running'));
+// Start server with extended timeout for 4K/8K cloud merging
+const server = app.listen(process.env.PORT || 3000, () => {
+  console.log('SURYANSH EDITS Universal Cloud API running');
+});
 server.setTimeout(180000);
