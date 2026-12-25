@@ -4,7 +4,121 @@ const cors = require('cors');
 const app = express();
 app.use(cors());
 app.use(express.json());
+// === SURYANSH EDITS ADMIN v2 (IP BAN, GEO-IP, CONFIG & ALERTS) ===
+app.set('trust proxy', 1);
 
+let activityLogs = [];
+let bannedIps = new Set();
+let siteConfig = {
+  announcement: '',
+  announcementActive: false,
+  maintenanceMode: false,
+  maintenanceMessage: 'SURYANSH EDITS is upgrading to 8K Quantum Engine. Back in a few minutes!'
+};
+const geoCache = new Map();
+
+function countryCodeToFlag(cc) {
+  if (!cc || cc.length !== 2) return '🌐';
+  return cc.toUpperCase().replace(/./g, c => String.fromCodePoint(127397 + c.charCodeAt()));
+}
+
+async function getGeoInfo(ip) {
+  if (!ip || ip === 'Unknown' || ip.startsWith('127.') || ip === '::1') {
+    return { location: 'Localhost', flag: '💻' };
+  }
+  if (geoCache.has(ip)) return geoCache.get(ip);
+  try {
+    const r = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`);
+    const d = await r.json();
+    const info = d && d.success
+      ? { location: `${d.city || 'Unknown'}, ${d.country_code || ''}`.replace(/, $/, ''), flag: countryCodeToFlag(d.country_code) }
+      : { location: 'Unknown', flag: '🌐' };
+    geoCache.set(ip, info);
+    return info;
+  } catch {
+    return { location: 'Unknown', flag: '🌐' };
+  }
+}
+
+function getClientInfo(req) {
+  const ip = (req.headers['x-forwarded-for'] || req.ip || 'Unknown').split(',')[0].trim();
+  const ua = req.headers['user-agent'] || 'Unknown';
+  let device = 'Desktop';
+  if (/android/i.test(ua)) device = 'Android';
+  else if (/iphone|ipad|ipod/i.test(ua)) device = 'iPhone / iOS';
+  else if (/windows/i.test(ua)) device = 'Windows PC';
+  else if (/macintosh/i.test(ua)) device = 'Mac';
+
+  let browser = 'Browser';
+  if (/edg/i.test(ua)) browser = 'Edge';
+  else if (/chrome/i.test(ua)) browser = 'Chrome';
+  else if (/safari/i.test(ua)) browser = 'Safari';
+  else if (/firefox/i.test(ua)) browser = 'Firefox';
+
+  return { ip, device, browser };
+}
+
+async function sendPhoneAlert(log) {
+  const text = `🚨 *SURYANSH EDITS — ${log.type.toUpperCase()}*\n📍 ${log.flag} ${log.location} (\`${log.ip}\`)\n📱 ${log.device} • ${log.browser}${log.url !== '-' ? `\n🔗 ${log.url} (${log.quality})` : ''}`;
+
+  if (process.env.DISCORD_WEBHOOK_URL) {
+    fetch(process.env.DISCORD_WEBHOOK_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: text })
+    }).catch(() => {});
+  }
+  if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
+    fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: process.env.TELEGRAM_CHAT_ID, text, parse_mode: 'Markdown' })
+    }).catch(() => {});
+  }
+}
+
+async function addLog(type, req, extra = {}) {
+  const info = getClientInfo(req);
+  const geo = await getGeoInfo(info.ip);
+  const entry = {
+    id: Date.now() + Math.random().toString(36).slice(2, 6),
+    time: new Date().toISOString(),
+    type,
+    ip: info.ip,
+    location: geo.location,
+    flag: geo.flag,
+    device: info.device,
+    browser: info.browser,
+    url: extra.url || '-',
+    quality: extra.quality || '-',
+    platform: extra.platform || '-'
+  };
+  activityLogs.unshift(entry);
+  if (activityLogs.length > 500) activityLogs.pop();
+  sendPhoneAlert(entry);
+}
+
+function isAdmin(req) {
+  const pass = process.env.ADMIN_PASSWORD || 'suryansh123';
+  const provided = req.headers['x-admin-password'] || (req.headers['authorization'] || '').replace('Bearer ', '') || req.query.password;
+  return provided === pass;
+}
+
+app.use((req, res, next) => {
+  if (req.path.startsWith('/api/admin') || req.path === '/api/config') return next();
+  const { ip } = getClientInfo(req);
+  if (bannedIps.has(ip)) return res.status(403).json({ error: 'Access denied. Your IP has been banned.' });
+  next();
+});
+
+app.use((req, res, next) => {
+  if (req.path.includes('download') || req.path.includes('info') || req.path.includes('fetch')) {
+    const targetUrl = req.query.url || (req.body && req.body.url) || '';
+    const quality = req.query.quality || (req.body && req.body.quality) || 'Auto';
+    let platform = 'Web';
+    if (targetUrl.includes('youtu')) platform = 'YouTube';
+    else if (targetUrl.includes('insta')) platform = 'Instagram';
+    if (targetUrl) addLog('download', req, {
 // =============================================================================
 // HELPER FUNCTIONS
 // =============================================================================
