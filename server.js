@@ -118,7 +118,49 @@ app.use((req, res, next) => {
     let platform = 'Web';
     if (targetUrl.includes('youtu')) platform = 'YouTube';
     else if (targetUrl.includes('insta')) platform = 'Instagram';
-    if (targetUrl) addLog('download', req, {
+    if (targetUrl) addLog('download', req, { url: targetUrl, quality, platform });
+  }
+  next();
+});
+
+app.post('/api/track', (req, res) => {
+  addLog('visit', req, { platform: 'Site Visit' });
+  res.json({ ok: true });
+});
+
+app.get('/api/config', (req, res) => {
+  const { ip } = getClientInfo(req);
+  res.json({ ...siteConfig, banned: bannedIps.has(ip) });
+});
+
+app.get('/api/admin/logs', (req, res) => {
+  if (!isAdmin(req)) return res.status(401).json({ error: 'Wrong password' });
+  res.json({ success: true, totalLogs: activityLogs.length, logs: activityLogs, bannedIps: [...bannedIps], config: siteConfig });
+});
+
+app.delete('/api/admin/logs', (req, res) => {
+  if (!isAdmin(req)) return res.status(401).json({ error: 'Wrong password' });
+  activityLogs = [];
+  res.json({ success: true });
+});
+
+app.post('/api/admin/ban', (req, res) => {
+  if (!isAdmin(req)) return res.status(401).json({ error: 'Wrong password' });
+  if (req.body && req.body.ip) bannedIps.add(req.body.ip.trim());
+  res.json({ success: true, bannedIps: [...bannedIps] });
+});
+
+app.post('/api/admin/unban', (req, res) => {
+  if (!isAdmin(req)) return res.status(401).json({ error: 'Wrong password' });
+  if (req.body && req.body.ip) bannedIps.delete(req.body.ip.trim());
+  res.json({ success: true, bannedIps: [...bannedIps] });
+});
+
+app.post('/api/admin/config', (req, res) => {
+  if (!isAdmin(req)) return res.status(401).json({ error: 'Wrong password' });
+  siteConfig = { ...siteConfig, ...(req.body || {}) };
+  res.json({ success: true, config: siteConfig });
+});
 // =============================================================================
 // HELPER FUNCTIONS
 // =============================================================================
