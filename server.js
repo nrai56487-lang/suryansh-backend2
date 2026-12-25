@@ -4,8 +4,32 @@ const cors = require('cors');
 const app = express();
 app.use(cors());
 app.use(express.json());
-// === SURYANSH EDITS ADMIN v2 (IP BAN, GEO-IP, CONFIG & ALERTS) ===
+// === SURYANSH EDITS ADMIN v2 + SUPABASE PERMANENT DB ===
 app.set('trust proxy', 1);
+
+const SB_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+const SB_KEY = process.env.SUPABASE_KEY || '';
+
+function sbHeaders(extra = {}) {
+  const h = { apikey: SB_KEY, 'Content-Type': 'application/json', ...extra };
+  if (SB_KEY.startsWith('eyJ')) h.Authorization = `Bearer ${SB_KEY}`;
+  return h;
+}
+
+async function sbFetch(path, options = {}) {
+  if (!SB_URL || !SB_KEY) return null;
+  try {
+    const res = await fetch(`${SB_URL}/rest/v1/${path}`, {
+      ...options,
+      headers: sbHeaders(options.headers || {})
+    });
+    if (!res.ok) return null;
+    const text = await res.text();
+    return text ? JSON.parse(text) : true;
+  } catch {
+    return null;
+  }
+}
 
 let activityLogs = [];
 let bannedIps = new Set();
@@ -16,6 +40,25 @@ let siteConfig = {
   maintenanceMessage: 'SURYANSH EDITS is upgrading to 8K Quantum Engine. Back in a few minutes!'
 };
 const geoCache = new Map();
+
+async function loadFromSupabase() {
+  const [logs, bans, cfgs] = await Promise.all([
+    sbFetch('activity_logs?select=*&order=time.desc&limit=500'),
+    sbFetch('banned_ips?select=ip'),
+    sbFetch('site_config?id=eq.1&select=*')
+  ]);
+  if (Array.isArray(logs)) activityLogs = logs;
+  if (Array.isArray(bans)) bannedIps = new Set(bans.map(b => b.ip));
+  if (Array.isArray(cfgs) && cfgs[0]) {
+    siteConfig = {
+      announcement: cfgs[0].announcement || '',
+      announcementActive: !!cfgs[0].announcement_active,
+      maintenanceMode: !!cfgs[0].maintenance_mode,
+      maintenanceMessage: cfgs[0].maintenance_message || siteConfig.maintenanceMessage
+    };
+  }
+}
+loadFromSupabase();
 
 function countryCodeToFlag(cc) {
   if (!cc || cc.length !== 2) return '🌐';
@@ -58,25 +101,6 @@ function getClientInfo(req) {
   return { ip, device, browser };
 }
 
-async function sendPhoneAlert(log) {
-  const text = `🚨 *SURYANSH EDITS — ${log.type.toUpperCase()}*\n📍 ${log.flag} ${log.location} (\`${log.ip}\`)\n📱 ${log.device} • ${log.browser}${log.url !== '-' ? `\n🔗 ${log.url} (${log.quality})` : ''}`;
-
-  if (process.env.DISCORD_WEBHOOK_URL) {
-    fetch(process.env.DISCORD_WEBHOOK_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content: text })
-    }).catch(() => {});
-  }
-  if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
-    fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: process.env.TELEGRAM_CHAT_ID, text, parse_mode: 'Markdown' })
-    }).catch(() => {});
-  }
-}
-
 async function addLog(type, req, extra = {}) {
   const info = getClientInfo(req);
   const geo = await getGeoInfo(info.ip);
@@ -95,7 +119,7 @@ async function addLog(type, req, extra = {}) {
   };
   activityLogs.unshift(entry);
   if (activityLogs.length > 500) activityLogs.pop();
-  sendPhoneAlert(entry);
+  sbFetch('activity_logs', { method: 'POST', body: JSON.stringify(entry) });
 }
 
 function isAdmin(req) {
@@ -133,37 +157,57 @@ app.get('/api/config', (req, res) => {
   res.json({ ...siteConfig, banned: bannedIps.has(ip) });
 });
 
-app.get('/api/admin/logs', (req, res) => {
+app.get('/api/admin/logs', async (req, res) => {
   if (!isAdmin(req)) return res.status(401).json({ error: 'Wrong password' });
+  await loadFromSupabase();
   res.json({ success: true, totalLogs: activityLogs.length, logs: activityLogs, bannedIps: [...bannedIps], config: siteConfig });
 });
 
-app.delete('/api/admin/logs', (req, res) => {
+app.delete('/api/admin/logs', async (req, res) => {
   if (!isAdmin(req)) return res.status(401).json({ error: 'Wrong password' });
   activityLogs = [];
+  await sbFetch('activity_logs?id=not.is.null', { method: 'DELETE' });
   res.json({ success: true });
 });
 
-app.post('/api/admin/ban', (req, res) => {
+app.post('/api/admin/ban', async (req, res) => {
   if (!isAdmin(req)) return res.status(401).json({ error: 'Wrong password' });
-  if (req.body && req.body.ip) bannedIps.add(req.body.ip.trim());
+  const ip = req.body && req.body.ip ? req.body.ip.trim() : '';
+  if (ip) {
+    bannedIps.add(ip);
+    await sbFetch('banned_ips', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=ignore-duplicates' },
+      body: JSON.stringify({ ip })
+    });
+  }
   res.json({ success: true, bannedIps: [...bannedIps] });
 });
 
-app.post('/api/admin/unban', (req, res) => {
+app.post('/api/admin/unban', async (req, res) => {
   if (!isAdmin(req)) return res.status(401).json({ error: 'Wrong password' });
-  if (req.body && req.body.ip) bannedIps.delete(req.body.ip.trim());
+  const ip = req.body && req.body.ip ? req.body.ip.trim() : '';
+  if (ip) {
+    bannedIps.delete(ip);
+    await sbFetch(`banned_ips?ip=eq.${encodeURIComponent(ip)}`, { method: 'DELETE' });
+  }
   res.json({ success: true, bannedIps: [...bannedIps] });
 });
 
-app.post('/api/admin/config', (req, res) => {
+app.post('/api/admin/config', async (req, res) => {
   if (!isAdmin(req)) return res.status(401).json({ error: 'Wrong password' });
   siteConfig = { ...siteConfig, ...(req.body || {}) };
+  await sbFetch('site_config?id=eq.1', {
+    method: 'PATCH',
+    body: JSON.stringify({
+      announcement: siteConfig.announcement,
+      announcement_active: siteConfig.announcementActive,
+      maintenance_mode: siteConfig.maintenanceMode,
+      maintenance_message: siteConfig.maintenanceMessage
+    })
+  });
   res.json({ success: true, config: siteConfig });
 });
-// =============================================================================
-// HELPER FUNCTIONS
-// =============================================================================
 
 /**
  * Simple async delay utility for polling merge progress.
